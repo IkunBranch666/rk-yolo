@@ -26,6 +26,10 @@ struct FakeCamera {
             if (badFormat) p.pixelformat=V4L2_PIX_FMT_MJPEG;
             break;
         }
+        case VIDIOC_S_PARM: break;
+        case VIDIOC_G_PARM:
+            static_cast<v4l2_streamparm*>(arg)->parm.capture.timeperframe = {1,30};
+            break;
         case VIDIOC_REQBUFS: static_cast<v4l2_requestbuffers*>(arg)->count=2; break;
         case VIDIOC_QUERYBUF: b->length=pixels.size(); break;
         case VIDIOC_QBUF: ++queues; pixels.fill(0); break;
@@ -65,6 +69,19 @@ int main() {
         REQUIRE(cam.read(&out,seq)==CaptureStatus::Damaged && io.queues==5);
     }
     REQUIRE(io.closed && !io.started && io.maps==0);
+    FakeCamera rate;
+    bool refused = false;
+    try {
+        V4L2Capture<FakeCamera> cam(rate);
+        cam.start("mock",4,2,25);
+    } catch (const std::runtime_error &) { refused = true; }
+    REQUIRE(refused && rate.closed && rate.maps==0);
+    FakeCamera valid;
+    {
+        V4L2Capture<FakeCamera> cam(valid);
+        cam.start("mock",4,2,30);
+        REQUIRE(valid.started);
+    }
     FakeCamera mjpeg;
     mjpeg.badFormat=true;
     bool rejected=false;

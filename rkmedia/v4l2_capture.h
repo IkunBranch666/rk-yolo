@@ -68,7 +68,7 @@ public:
         if (fd >= 0) io.closeDevice(fd);
     }
 
-    void start(const char *path, unsigned width, unsigned height) {
+    void start(const char *path, unsigned width, unsigned height, unsigned fps = 0) {
         if (fd >= 0) throw std::logic_error("capture already started");
         fd = io.openDevice(path);
         if (fd < 0) fail("open camera");
@@ -89,6 +89,17 @@ public:
             !pix.height || pix.width > 16384 || pix.height > 16384 ||
             pix.bytesperline < pix.width * 2 || pix.field != V4L2_FIELD_NONE)
             throw std::runtime_error("need progressive packed YUYV, even width and valid stride");
+        if (fps) {
+            v4l2_streamparm param{};
+            param.type = type;
+            param.parm.capture.timeperframe = {1, fps};
+            if (!call(VIDIOC_S_PARM, &param)) fail("S_PARM");
+            if (!call(VIDIOC_G_PARM, &param)) fail("G_PARM");
+            const auto t = param.parm.capture.timeperframe;
+            if (!t.numerator || uint64_t(t.numerator) * fps != t.denominator ||
+                pix.width != width || pix.height != height)
+                throw std::runtime_error("camera did not negotiate requested dimensions/fps");
+        }
         v4l2_requestbuffers req{};
         req.type = type;
         req.memory = V4L2_MEMORY_MMAP;
@@ -115,8 +126,8 @@ public:
 
     // Null output means the application is full. Discard this frame before
     // assigning a task ID, but always give the camera its buffer back.
-    CaptureStatus read(cv::Mat *output, uint32_t &sequence) {
-        int rc = io.wait(fd, 2);
+    CaptureStatus read(cv::Mat *output, uint32_t &sequence, int timeoutMs = 2) {
+        int rc = io.wait(fd, timeoutMs);
         if (rc == 0 || (rc < 0 && errno == EINTR)) return CaptureStatus::Idle;
         if (rc < 0) fail("poll");
         v4l2_buffer b{};
