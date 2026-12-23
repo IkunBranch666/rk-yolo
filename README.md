@@ -99,3 +99,14 @@ echo "$out"
 ```
 
 匹配脚本要求从 0 开始的连续帧号。按同帧同类、IoU 降序一一匹配，只衡量一致性。重放脚本轮换 5 个配置，包含首帧，不输出预测文件，保留每次日志与 runs.csv。请按实际输入调整 --frames。请勿用无标注对照结果推算 mAP。
+
+### 独立 V4L2 采集入口（Linux 用户态）
+
+```bash
+cmake --build build-hw --target yolo26_camera v4l2_test -j4
+./build-hw/v4l2_test
+# 仅在确认 videoN 为支持 YUYV 的摄像头后运行，以下最多出队 300 帧
+./build-hw/yolo26_camera "$MODEL" /dev/videoN 300
+```
+
+请求 640×480 的单平面逐行 YUYV，按 S_FMT 返回的实际宽高、bytesperline 处理。poll 后 DQBUF，OpenCV 转为独立 BGR 槽，立即 QBUF。三槽满时丢掉本次新帧，仍归还采集槽，只给接纳的帧分配连续任务 ID。计数区分 damaged、drop_new 和 sequence_gaps（序号不连续次数）。不保存画面。模拟测试只验证用户态逻辑，不代表摄像头驱动、真实 DMA 或传感器已完成验证。摄像头路径没有接 MPP、EXPBUF 或 MJPEG，文件路径运行方式保持不变。

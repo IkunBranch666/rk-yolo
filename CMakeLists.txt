@@ -49,11 +49,15 @@ add_executable(yolo26_benchmark
     yolo26/yolo26_benchmark.cpp
     ${YOLO26_CORE_SOURCES})
 
+add_executable(yolo26_camera EXCLUDE_FROM_ALL yolo26/yolo26_camera.cpp ${YOLO26_CORE_SOURCES})
+add_executable(v4l2_test EXCLUDE_FROM_ALL tools/v4l2_test.cpp)
+target_include_directories(v4l2_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(v4l2_test PRIVATE ${OpenCV_LIBS})
 add_executable(pool_test EXCLUDE_FROM_ALL tools/pool_test.cpp ${YOLO26_CORE_SOURCES})
 
 # 4 头（P2）与动态路由 3 头变体：需要时替换 postprocess/task 源文件即可，
 # 见本目录 README.md「检测头变体」一节。
-foreach(target yolo26_video yolo26_metrics yolo26_compare yolo26_benchmark pool_test)
+foreach(target yolo26_video yolo26_metrics yolo26_compare yolo26_benchmark pool_test yolo26_camera)
     target_include_directories(${target} PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
         "${RKNN_INCLUDE_DIR}"
@@ -68,7 +72,7 @@ endforeach()
 option(YOLO_RGA "Enable RGA preprocessing and shared RKNN input" ON)
 option(YOLO_MPP "Enable optional H.264 MP4 reader (requires RGA)" OFF)
 set(RGA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/rga/RK3588")
-foreach(target yolo26_video yolo26_metrics yolo26_compare yolo26_benchmark pool_test)
+foreach(target yolo26_video yolo26_metrics yolo26_compare yolo26_benchmark pool_test yolo26_camera)
     target_sources(${target} PRIVATE process/rga_input.cpp)
     if(YOLO_RGA)
         target_compile_definitions(${target} PRIVATE YOLO_RGA)
