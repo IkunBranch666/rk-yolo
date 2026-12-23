@@ -117,14 +117,6 @@ nn_error_e Yolov26Custom::SetNpuCoreMask(int core_mask)
     return engine_->SetNpuCoreMask(core_mask);
 }
 
-nn_error_e Yolov26Custom::Preprocess(const cv::Mat &img, cv::Mat &image_letterbox)
-{
-    float wh_ratio = (float)input_tensor_.attr.dims[2] / (float)input_tensor_.attr.dims[1];
-    letterbox_info_ = letterbox(img, image_letterbox, wh_ratio);
-    cvimg2tensor(image_letterbox, input_tensor_.attr.dims[2], input_tensor_.attr.dims[1], input_tensor_);
-    return NN_SUCCESS;
-}
-
 nn_error_e Yolov26Custom::Inference()
 {
     std::vector<tensor_data_s> inputs;
@@ -134,28 +126,24 @@ nn_error_e Yolov26Custom::Inference()
 
 nn_error_e Yolov26Custom::Decode(cv::Size canvas, cv::Size original, const cv::Rect &roi, std::vector<Detection> &objects)
 {
-    void *output_data[6]{};
-    for (int i = 0; i < output_head_num_; i++)
-    {
-        output_data[i] = (void *)output_tensors_[i].data;
-    }
     std::vector<float> DetectiontRects;
-    if(output_head_num_ == 6)
-    {
-        if (want_float_) {
-            yolo::GetConvDetectionResult((float **)output_data, DetectiontRects);
-        } else {
-            yolo::GetConvDetectionResultInt8((int8_t **)output_data, out_zps_, out_scales_, DetectiontRects);
-        }
+    int rc;
+    if (want_float_) {
+        float *buffers[6]{};
+        for (int i = 0; i < output_head_num_; ++i)
+            buffers[i] = static_cast<float *>(output_tensors_[i].data);
+        rc = output_head_num_ == 6
+            ? yolo::GetConvDetectionResult(buffers, DetectiontRects)
+            : yolo::GetConvDetectionResultOriginal(buffers, DetectiontRects);
+    } else {
+        int8_t *buffers[6]{};
+        for (int i = 0; i < output_head_num_; ++i)
+            buffers[i] = static_cast<int8_t *>(output_tensors_[i].data);
+        rc = output_head_num_ == 6
+            ? yolo::GetConvDetectionResultInt8(buffers, out_zps_, out_scales_, DetectiontRects)
+            : yolo::GetConvDetectionResultInt8Original(buffers, out_zps_, out_scales_, DetectiontRects);
     }
-    if(output_head_num_ == 1)
-    {
-        if (want_float_) {
-            yolo::GetConvDetectionResultOriginal((float **)output_data, DetectiontRects);
-        } else {
-            yolo::GetConvDetectionResultInt8Original((int8_t **)output_data, out_zps_, out_scales_, DetectiontRects);
-        }
-    }
+    if (rc != 0 || DetectiontRects.size() % 6) return NN_RKNN_OUTPUT_ATTR_ERROR;
 
     // Use the actual rounded RGA rectangle. Round only in source coordinates.
     auto project = [&](float x, float y) {
@@ -204,18 +192,14 @@ nn_error_e Yolov26Custom::RunFrame(const VideoFrame &frame, std::vector<Detectio
     auto start = FrameClock::now();
     cv::Size canvas;
     cv::Rect roi;
-    cv::Mat padded;
     if (bound_.fd >= 0) {
         if (!resizeToRgb(frame, bound_, 640, roi)) return NN_RKNN_INPUT_SET_FAIL;
         canvas = cv::Size(640,640);
     } else {
         if (frame.fd >= 0) return NN_RKNN_INPUT_ATTR_ERROR;
-        auto status = Preprocess(frame.bgr, padded);
-        if (status != NN_SUCCESS) return status;
-        canvas = padded.size();
-        roi = cv::Rect(letterbox_info_.hor ? letterbox_info_.pad : 0,
-                       letterbox_info_.hor ? 0 : letterbox_info_.pad,
-                       frame.bgr.cols, frame.bgr.rows);
+        cv::Mat rgb(640, 640, CV_8UC3, input_tensor_.data);
+        if (!prepareRgb(frame.bgr, rgb, resize_scratch_, padding_scratch_, canvas, roi))
+            return NN_RKNN_INPUT_ATTR_ERROR;
     }
     auto pre = FrameClock::now();
     auto status = Inference();

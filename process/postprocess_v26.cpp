@@ -2,6 +2,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <algorithm>
+#include <array>
 #include <mutex>
 #include <math.h>
 #include "utils/logging.h"
@@ -146,99 +147,67 @@ namespace yolo
         return meshgrid;
     }
     
-    // int8 推理版本
-    int GetConvDetectionResultInt8(int8_t **pBlob, std::vector<int> &qnt_zp, std::vector<float> &qnt_scale,
-                                   std::vector<float> &DetectiontRects)
+    // One independent table per output per worker. Store FP32 offsets before
+    // adding grid coordinates to preserve the original rounding on ARM with FMA.
+    template <bool Classification>
+    struct QuantTable {
+        std::array<float, 256> values{};
+        int zp = 0;
+        float scale = 0;
+        bool valid = false;
+
+        void update(int z, float s) {
+            if (valid && z == zp && s == scale) return;
+            zp = z;
+            scale = s;
+            for (int q = -128; q <= 127; ++q) {
+                const float v = DeQnt2F32(static_cast<int8_t>(q), z, s);
+                values[q + 128] = Classification ? sigmoid(v) : v;
+            }
+            valid = true;
+        }
+    };
+
+    int GetConvDetectionResultInt8(int8_t **pBlob, std::vector<int> &qnt_zp,
+                                   std::vector<float> &qnt_scale, std::vector<float> &DetectiontRects)
     {
         LoadPostprocessParams();
-        int ret = 0;
-        static auto meshgrid = GenerateMeshgrid();
-        
-        int gridIndex = -2;
-        float xmin = 0, ymin = 0, xmax = 0, ymax = 0;
-        float cls_val = 0;
-        float cls_max = 0;
-        int cls_index = 0;
-
-        int quant_zp_cls = 0, quant_zp_reg = 0;
-        float quant_scale_cls = 0, quant_scale_reg = 0;
-
-        float locval = 0;
-        std::vector<float> RegDFL;
+        if (!pBlob || qnt_zp.size() < 6 || qnt_scale.size() < 6) return -1;
+        static const auto meshgrid = GenerateMeshgrid();
+        static thread_local QuantTable<true> classes[3];
+        static thread_local QuantTable<false> distances[3];
+        int gridIndex = 0;
         std::vector<DetectRect> detectRects;
-
-        for (int index = 0; index < headNum; index++)
-        {
-            int8_t *reg = (int8_t *)pBlob[index * 2 + 0];
-            int8_t *cls = (int8_t *)pBlob[index * 2 + 1];
-
-            quant_zp_reg = qnt_zp[index * 2 + 0];
-            quant_zp_cls = qnt_zp[index * 2 + 1];
-            quant_scale_reg = qnt_scale[index * 2 + 0];
-            quant_scale_cls = qnt_scale[index * 2 + 1];
-
-            for (int h = 0; h < mapSize[index][0]; h++)
-            {
-                for (int w = 0; w < mapSize[index][1]; w++)
-                {
-                    gridIndex += 2;
-
-                    if (1 == class_num)
-                    {
-                        cls_max = sigmoid(DeQnt2F32(cls[0 * mapSize[index][0] * mapSize[index][1] + h * mapSize[index][1] + w], quant_zp_cls, quant_scale_cls));
-                        cls_index = 0;
-                    }
-                    else
-                    {
-                        for (int cl = 0; cl < class_num; cl++)
-                        {
-                            cls_val = cls[cl * mapSize[index][0] * mapSize[index][1] + h * mapSize[index][1] + w];
-                            if (0 == cl)
-                            {
-                                cls_max = cls_val;
-                                cls_index = cl;
-                            }
-                            else if (cls_val > cls_max)
-                            {
-                                cls_max = cls_val;
-                                cls_index = cl;
-                            }
-                        }
-                        cls_max = sigmoid(DeQnt2F32(cls_max, quant_zp_cls, quant_scale_cls));
-                    }
-
-                    if (cls_max > objectThreshold)
-                    {
-                        RegDFL.clear();
-                        for (int lc = 0; lc < 4; lc++)
-                        {
-                            locval = DeQnt2F32(reg[lc * mapSize[index][0] * mapSize[index][1] + h * mapSize[index][1] + w], quant_zp_reg, quant_scale_reg);
-                            RegDFL.push_back(locval);
-                        }
-
-                        xmin = (meshgrid[gridIndex + 0] - RegDFL[0]) * strides[index];
-                        ymin = (meshgrid[gridIndex + 1] - RegDFL[1]) * strides[index];
-                        xmax = (meshgrid[gridIndex + 0] + RegDFL[2]) * strides[index];
-                        ymax = (meshgrid[gridIndex + 1] + RegDFL[3]) * strides[index];
-
-                        xmin = xmin > 0 ? xmin : 0;
-                        ymin = ymin > 0 ? ymin : 0;
-                        xmax = xmax < input_w ? xmax : input_w;
-                        ymax = ymax < input_h ? ymax : input_h;
-
-                        if (xmin >= 0 && ymin >= 0 && xmax <= input_w && ymax <= input_h)
-                        {
-                            DetectRect temp;
-                            temp.xmin = xmin / input_w;
-                            temp.ymin = ymin / input_h;
-                            temp.xmax = xmax / input_w;
-                            temp.ymax = ymax / input_h;
-                            temp.classId = cls_index;
-                            temp.score = cls_max;
-                            detectRects.push_back(temp);
-                        }
-                    }
-                }
+        for (int head = 0; head < headNum; ++head) {
+            const int r = head * 2, c = r + 1;
+            const int8_t *reg = pBlob[r], *cls = pBlob[c];
+            if (!reg || !cls) return -1;
+            auto &scores = classes[head];
+            auto &offsets = distances[head];
+            offsets.update(qnt_zp[r], qnt_scale[r]);
+            scores.update(qnt_zp[c], qnt_scale[c]);
+            const int cells = mapSize[head][0] * mapSize[head][1];
+            for (int k = 0; k < cells; ++k, gridIndex += 2) {
+                // Five NCHW class planes share a quantizer. Resolve ties in
+                // original class order, only when a candidate passes the threshold.
+                int best = cls[k];
+                for (int label = 1; label < class_num; ++label)
+                    best = std::max(best, int(cls[label * cells + k]));
+                const float score = scores.values[best + 128];
+                if (!(score > objectThreshold)) continue;
+                int id = 0;
+                while (id + 1 < class_num && cls[id * cells + k] != best) ++id;
+                const float x = meshgrid[gridIndex], y = meshgrid[gridIndex + 1];
+                auto offset = [&](int channel) {
+                    return offsets.values[int(reg[channel * cells + k]) + 128];
+                };
+                const float stride = strides[head];
+                const float xmin = std::max(0.f, (x - offset(0)) * stride);
+                const float ymin = std::max(0.f, (y - offset(1)) * stride);
+                const float xmax = std::min(float(input_w), (x + offset(2)) * stride);
+                const float ymax = std::min(float(input_h), (y + offset(3)) * stride);
+                detectRects.push_back({xmin / input_w, ymin / input_h, xmax / input_w,
+                                       ymax / input_h, score, id});
             }
         }
 
@@ -285,7 +254,7 @@ namespace yolo
             }
         }
 
-        return ret;
+        return 0;
     }
     
     // 浮点数 推理版本

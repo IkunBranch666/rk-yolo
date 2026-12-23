@@ -17,4 +17,8 @@ LetterBoxInfo letterbox_rga(const cv::Mat& img, cv::Mat& img_letterbox, float wh
 void cvimg2tensor(const cv::Mat &img, uint32_t width, uint32_t height, tensor_data_s &tensor);
 void cvimg2tensor_rga(const cv::Mat &img, uint32_t width, uint32_t height, tensor_data_s &tensor);
 
+// Caller owns the RGB tensor and per-worker scratch Mats. All must be disjoint.
+bool prepareRgb(const cv::Mat &bgr, cv::Mat &rgb, cv::Mat &scratch,
+                cv::Mat &padded, cv::Size &canvas, cv::Rect &roi);
+
 #endif // RK3588_DEMO_PREPROCESS_H

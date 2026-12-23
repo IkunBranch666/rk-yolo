@@ -25,6 +25,7 @@ private:
     nn_error_e Postprocess(const cv::Mat &img, std::vector<Detection> &objects);
 
     nn_error_e Decode(cv::Size canvas, cv::Size original, const cv::Rect &roi, std::vector<Detection> &objects);
+    cv::Mat resize_scratch_, padding_scratch_;
     InputBuffer bound_;
     bool ready_;
     LetterBoxInfo letterbox_info_;

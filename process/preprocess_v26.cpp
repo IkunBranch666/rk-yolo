@@ -80,3 +80,45 @@ void cvimg2tensor(const cv::Mat &img, uint32_t width, uint32_t height, tensor_da
     // BGR to RGB
     memcpy(tensor.data, img_resized.data, tensor.attr.size);
 }
+
+// For integer downsampling with aligned borders, resizing the visible region
+// samples exactly the same pixels as resizing the entire padded canvas.
+bool prepareRgb(const cv::Mat &bgr, cv::Mat &rgb, cv::Mat &scratch,
+                cv::Mat &padded, cv::Size &canvas, cv::Rect &roi)
+{
+    if (bgr.empty() || bgr.type() != CV_8UC3 || rgb.empty() ||
+        rgb.type() != CV_8UC3 || rgb.cols != rgb.rows) return false;
+    const int side = std::max(bgr.cols, bgr.rows);
+    const int left = (side - bgr.cols) / 2, top = (side - bgr.rows) / 2;
+    const int factor = side / rgb.cols;
+    if (factor >= 1 && side % rgb.cols == 0 &&
+        (side - bgr.cols) % (2 * factor) == 0 &&
+        (side - bgr.rows) % (2 * factor) == 0 && !bgr.isSubmatrix()) {
+        canvas = cv::Size(side, side);
+        roi = cv::Rect(left, top, bgr.cols, bgr.rows);
+        cv::Rect dst(left / factor, top / factor, bgr.cols / factor, bgr.rows / factor);
+        if (top) {
+            rgb.rowRange(0, dst.y).setTo(0);
+            rgb.rowRange(dst.y + dst.height, rgb.rows).setTo(0);
+        } else if (left) {
+            rgb.colRange(0, dst.x).setTo(0);
+            rgb.colRange(dst.x + dst.width, rgb.cols).setTo(0);
+        }
+        cv::Mat content = rgb(dst);
+        if (factor == 1) {
+            cv::cvtColor(bgr, content, cv::COLOR_BGR2RGB);
+        } else {
+            cv::resize(bgr, scratch, dst.size(), 0, 0, cv::INTER_LINEAR);
+            cv::cvtColor(scratch, content, cv::COLOR_BGR2RGB);
+        }
+    } else {
+        // Preserve the original rounding and border sampling for awkward ratios.
+        LetterBoxInfo info = letterbox(bgr, padded, 1.f);
+        canvas = padded.size();
+        roi = cv::Rect(info.hor ? info.pad : 0, info.hor ? 0 : info.pad,
+                       bgr.cols, bgr.rows);
+        cv::resize(padded, scratch, rgb.size(), 0, 0, cv::INTER_LINEAR);
+        cv::cvtColor(scratch, rgb, cv::COLOR_BGR2RGB);
+    }
+    return true;
+}
