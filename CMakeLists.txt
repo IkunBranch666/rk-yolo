@@ -25,10 +25,14 @@ if(NOT RKNN_INCLUDE_DIR OR NOT RKNN_RUNTIME_LIBRARY)
     message(FATAL_ERROR "RKNN Runtime not found under ${RKNN_API_DIR}")
 endif()
 
+# For a controlled experiment, build the same executable with only the
+# pre-LUT decoder substituted. Production builds use the default.
+set(YOLO_POST_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/process/postprocess_v26.cpp"
+    CACHE FILEPATH "INT8 postprocessor source file for reference comparisons")
 set(YOLO26_CORE_SOURCES
     engine/rknn_engine.cpp
     process/preprocess_v26.cpp
-    process/postprocess_v26.cpp
+    "${YOLO_POST_SOURCE}"
     task/yolov26_custom.cpp
     task/yolov26_thread_pool.cpp
     yolo26/benchmark_stats.cpp)
@@ -88,6 +92,6 @@ if(YOLO_MPP)
     pkg_check_modules(MPP REQUIRED IMPORTED_TARGET rockchip_mpp)
     pkg_check_modules(AV REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil)
     target_compile_definitions(yolo26_video PRIVATE YOLO_MPP)
-    target_sources(yolo26_video PRIVATE rkmedia/mpp_reader.cpp)
+    target_sources(yolo26_video PRIVATE rkmedia/mpp_reader.cpp rkmedia/software_reader.cpp)
     target_link_libraries(yolo26_video PRIVATE PkgConfig::MPP PkgConfig::AV)
 endif()

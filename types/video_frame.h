@@ -7,10 +7,12 @@
 // the retained MppFrame, not the integer fd, keeps the decoder slot busy.
 struct VideoFrame {
     cv::Mat bgr;
+    // Compact NV12 in host RAM, for matched software/MPP copy controls.
+    cv::Mat nv12;
     std::shared_ptr<void> owner;
     int fd = -1;
     int width = 0, height = 0, hstride = 0, vstride = 0;
-    cv::Size size() const { return fd < 0 ? bgr.size() : cv::Size(width, height); }
+    cv::Size size() const { return fd < 0 && nv12.empty() ? bgr.size() : cv::Size(width, height); }
 };
 
 struct InputBuffer {

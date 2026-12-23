@@ -18,6 +18,7 @@
 #include "benchmark_stats.h"
 #ifdef YOLO_MPP
 #include "rkmedia/mpp_reader.h"
+#include "rkmedia/software_reader.h"
 #endif
 #include "task/yolov26_custom.h"
 #include "task/yolov26_thread_pool.h"
@@ -269,7 +270,7 @@ void PrintUsage(const char *program) {
     NN_LOG_INFO("  %s ./weights/maritime_int8.rknn ./images/val 3 ./preds/rknn_int8 0 0 rknn_int8", program);
     NN_LOG_INFO("Environment variables:");
     NN_LOG_INFO("  YOLO_CONF=0.35 YOLO_NMS=0.40 YOLO_MAX_DET=300 YOLO_MAX_IMAGES=0");
-    NN_LOG_INFO("  YOLO_VIDEO_BACKEND=ffmpeg|gstreamer|any|mpp; YOLO_PREPROCESS=opencv|rga");
+    NN_LOG_INFO("  YOLO_VIDEO_BACKEND=ffmpeg|gstreamer|any|ffmpeg-nv12|mpp-copy|mpp; YOLO_PREPROCESS=opencv|opencv-legacy|opencv-fresh|opencv-bound|rga");
     NN_LOG_INFO("  YOLO_DISPLAY=1 enables OpenCV windows; default is headless/no display.");
 }
 
@@ -467,24 +468,29 @@ int RunVideoDemo(const std::string &model_file,
                  int num_threads,
                  const std::string &pred_dir,
                  bool record) {
-    const bool hardware = ToLower(GetEnvString("YOLO_VIDEO_BACKEND", "ffmpeg")) == "mpp";
+    const auto backend = ToLower(GetEnvString("YOLO_VIDEO_BACKEND", "ffmpeg"));
+    const bool copyFrame = EnvEnabled("YOLO_COPY_FRAME");
+    const bool softwareNv12 = backend == "ffmpeg-nv12";
+    const bool nv12 = softwareNv12 || backend == "mpp" || backend == "mpp-copy";
     const bool display = EnvEnabled("YOLO_DISPLAY") && !EnvEnabled("YOLO_NO_DISPLAY");
     const auto pre = GetEnvString("YOLO_PREPROCESS", "opencv");
-    if ((pre != "opencv" && pre != "rga") ||
-        (hardware && (pre != "rga" || record || display || !FileExists(video_file)))) {
-        NN_LOG_ERROR("MPP requires local H.264, YOLO_PREPROCESS=rga, no display/record.");
+    if ((pre != "opencv" && pre != "opencv-legacy" && pre != "opencv-fresh" &&
+         pre != "opencv-bound" && pre != "rga") ||
+        (nv12 && (pre != "rga" || copyFrame || record || display || !FileExists(video_file)))) {
+        NN_LOG_ERROR("NV12 backends require local H.264, YOLO_PREPROCESS=rga, no display/record.");
         return -1;
     }
     // Construct the reader before the pool so the decoder outlives all tasks.
     cv::VideoCapture cap;
 #ifdef YOLO_MPP
     MppReader decoder;
+    SoftwareReader sw;
 #endif
     cv::VideoWriter writer;
-    if (hardware) {
+    if (nv12) {
 #ifdef YOLO_MPP
-        if (!decoder.open(video_file)) {
-            NN_LOG_ERROR("MPP open failed (local H.264 required)");
+        if (!(softwareNv12 ? sw.open(video_file) : decoder.open(video_file))) {
+            NN_LOG_ERROR("NV12 reader open failed (local H.264 required)");
             return -1;
         }
 #else
@@ -530,7 +536,8 @@ int RunVideoDemo(const std::string &model_file,
             slot.begin = FrameClock::now();
             int got = 0;
 #ifdef YOLO_MPP
-            if (hardware) got = decoder.read(slot.frame);
+            if (nv12) got = softwareNv12 ? sw.read(slot.frame)
+                                          : decoder.read(slot.frame, backend == "mpp-copy");
             else
 #endif
                 got = cap.read(slot.frame.bgr) ? 1 : 0;
@@ -543,8 +550,11 @@ int RunVideoDemo(const std::string &model_file,
                 eof = true;
             } else {
                 slot.size = slot.frame.size();
-                if (pool.submitFrame(slot.frame, submitted) != NN_SUCCESS) return -1;
-                if (hardware) slot.frame = VideoFrame{}; // task now holds the MPP owner
+                if (copyFrame) {
+                    // Safe deep-copy control for quantifying the benefit of retaining slots.
+                    if (pool.submitTask(slot.frame.bgr.clone(), submitted) != NN_SUCCESS) return -1;
+                } else if (pool.submitFrame(slot.frame, submitted) != NN_SUCCESS) return -1;
+                if (nv12) slot.frame = VideoFrame{}; // task retains the owner or Mat
                 ++submitted;
             }
         }
@@ -592,7 +602,7 @@ int RunVideoDemo(const std::string &model_file,
     if (display) cv::destroyAllWindows();
     if (!completed) return -1;
     NN_LOG_INFO("RESULT reader=%s pre=%s threads=%d frames=%d boxes=%zu wall_ms=%.3f fps=%.2f",
-                hardware ? "mpp" : cap.getBackendName().c_str(), pre.c_str(), num_threads,
+                nv12 ? backend.c_str() : cap.getBackendName().c_str(), pre.c_str(), num_threads,
                 completed, boxes, wall, completed * 1000.0 / wall);
     auto report = [](const char *name, const BenchmarkStats &stats) {
         NN_LOG_INFO("STAGE %s n=%zu mean=%.3f p50=%.3f p95=%.3f p99=%.3f ms", name,

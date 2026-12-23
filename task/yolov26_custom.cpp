@@ -59,7 +59,13 @@ nn_error_e Yolov26Custom::LoadModel(const char *model_path)
     if (dims[0] != 1 || dims[1] != 640 || dims[2] != 640 || dims[3] != 3)
         return NN_RKNN_INPUT_ATTR_ERROR;
     const char *pre = getenv("YOLO_PREPROCESS");
-    if (pre && std::string(pre) == "rga") {
+    const std::string name = pre ? pre : "opencv";
+    if (name == "rga") mode_ = Pre::Rga;
+    else if (name == "opencv-bound") mode_ = Pre::BoundCpu;
+    else if (name == "opencv-fresh") mode_ = Pre::Fresh;
+    else if (name == "opencv-legacy") mode_ = Pre::Legacy;
+    else if (name != "opencv") return NN_RKNN_INPUT_ATTR_ERROR;
+    if (mode_ == Pre::Rga || mode_ == Pre::BoundCpu) {
         auto status = engine_->BindRgbInput(bound_);
         if (status != NN_SUCCESS) return status;
     } else {
@@ -187,19 +193,43 @@ nn_error_e Yolov26Custom::RunFrame(const VideoFrame &frame, std::vector<Detectio
 {
     objects.clear();
     if (!ready_) return NN_RKNN_MODEL_NOT_LOAD;
-    if (frame.fd < 0 && (frame.bgr.empty() || frame.bgr.type() != CV_8UC3))
+    if (frame.fd < 0 && frame.nv12.empty() && (frame.bgr.empty() || frame.bgr.type() != CV_8UC3))
         return NN_RKNN_INPUT_ATTR_ERROR;
     auto start = FrameClock::now();
     cv::Size canvas;
     cv::Rect roi;
-    if (bound_.fd >= 0) {
+    if (mode_ == Pre::Rga) {
         if (!resizeToRgb(frame, bound_, 640, roi)) return NN_RKNN_INPUT_SET_FAIL;
         canvas = cv::Size(640,640);
     } else {
-        if (frame.fd >= 0) return NN_RKNN_INPUT_ATTR_ERROR;
-        cv::Mat rgb(640, 640, CV_8UC3, input_tensor_.data);
-        if (!prepareRgb(frame.bgr, rgb, resize_scratch_, padding_scratch_, canvas, roi))
-            return NN_RKNN_INPUT_ATTR_ERROR;
+        if (frame.fd >= 0 || !frame.nv12.empty()) return NN_RKNN_INPUT_ATTR_ERROR;
+        if (mode_ == Pre::Legacy) {
+            cv::Mat padded;
+            auto info = letterbox(frame.bgr, padded, 1.f);
+            cvimg2tensor(padded, 640, 640, input_tensor_);
+            canvas = padded.size();
+            roi = cv::Rect(info.hor ? info.pad : 0, info.hor ? 0 : info.pad,
+                           frame.bgr.cols, frame.bgr.rows);
+        } else {
+            const bool bound = mode_ == Pre::BoundCpu;
+            if (bound && (!bound_.mapped || bound_.stride < 640))
+                return NN_RKNN_INPUT_ATTR_ERROR;
+            cv::Mat rgb(640, 640, CV_8UC3, bound ? bound_.mapped : input_tensor_.data,
+                        bound ? size_t(bound_.stride) * 3 : size_t(640 * 3));
+            if (bound && !syncRgbWrite(bound_.fd, true)) return NN_RKNN_INPUT_SET_FAIL;
+            bool ok;
+            try {
+                cv::Mat scratch, pad;
+                const bool fresh = mode_ == Pre::Fresh;
+                ok = prepareRgb(frame.bgr, rgb, fresh ? scratch : resize_scratch_,
+                                fresh ? pad : padding_scratch_, canvas, roi);
+            } catch (...) {
+                if (bound) syncRgbWrite(bound_.fd, false);
+                throw;
+            }
+            if (bound && !syncRgbWrite(bound_.fd, false)) return NN_RKNN_INPUT_SET_FAIL;
+            if (!ok) return NN_RKNN_INPUT_ATTR_ERROR;
+        }
     }
     auto pre = FrameClock::now();
     auto status = Inference();

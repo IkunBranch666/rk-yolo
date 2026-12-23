@@ -26,6 +26,8 @@ private:
 
     nn_error_e Decode(cv::Size canvas, cv::Size original, const cv::Rect &roi, std::vector<Detection> &objects);
     cv::Mat resize_scratch_, padding_scratch_;
+    enum class Pre { Legacy, Fresh, Reuse, BoundCpu, Rga };
+    Pre mode_ = Pre::Reuse;
     InputBuffer bound_;
     bool ready_;
     LetterBoxInfo letterbox_info_;

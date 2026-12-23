@@ -1,6 +1,18 @@
 #include "mpp_reader.h"
 #include "utils/logging.h"
 #include <thread>
+#include <linux/dma-buf.h>
+#include <sys/ioctl.h>
+#include <cerrno>
+#include <cstring>
+
+static bool syncRead(int fd, uint64_t phase) {
+    dma_buf_sync sync{phase | DMA_BUF_SYNC_READ};
+    int rc;
+    do { rc = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync); }
+    while (rc < 0 && (errno == EINTR || errno == EAGAIN));
+    return rc == 0;
+}
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/bsf.h>
@@ -84,7 +96,7 @@ bool MppReader::open(const std::string &path) {
     return s.api->control(s.ctx, MPP_SET_OUTPUT_TIMEOUT, &timeout) == MPP_OK;
 }
 
-int MppReader::read(VideoFrame &out) {
+int MppReader::read(VideoFrame &out, bool copy) {
     auto &s = *impl_;
     out = VideoFrame{};
     if (s.ended) return 0;
@@ -122,8 +134,29 @@ int MppReader::read(VideoFrame &out) {
             out.height = mpp_frame_get_height(f);
             out.hstride = mpp_frame_get_hor_stride(f);
             out.vstride = mpp_frame_get_ver_stride(f);
-            out.owner = std::move(owner);
-            return out.fd >= 0 ? 1 : -1;
+            if (out.fd < 0 || out.width <= 0 || out.height <= 0 ||
+                ((out.width | out.height) & 1) || out.hstride < out.width ||
+                out.vstride < out.height) return -1;
+            if (!copy) {
+                out.owner = std::move(owner);
+                return 1;
+            }
+            // Compact only the valid rows. The UV plane starts at vstride, not height.
+            const int w = out.width, h = out.height;
+            const size_t pitch = out.hstride, uv = pitch * out.vstride;
+            if (uv + pitch * (h / 2) > mpp_buffer_get_size(buffer)) return -1;
+            const auto *p = static_cast<const unsigned char *>(mpp_buffer_get_ptr(buffer));
+            out.nv12.create(h + h / 2, w, CV_8UC1);
+            if (!p || !syncRead(out.fd, DMA_BUF_SYNC_START)) return -1;
+            for (int y = 0; y < h; ++y)
+                memcpy(out.nv12.ptr(y), p + y * pitch, w);
+            for (int y = 0; y < h / 2; ++y)
+                memcpy(out.nv12.ptr(h + y), p + uv + y * pitch, w);
+            if (!syncRead(out.fd, DMA_BUF_SYNC_END)) return -1;
+            out.fd = -1;
+            out.hstride = w;
+            out.vstride = h;
+            return 1;
         }
         if (!s.eosSent) {
             if (!s.pending && !s.preparePacket()) return -1;

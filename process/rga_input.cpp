@@ -15,6 +15,16 @@ static bool syncCpu(int fd, uint64_t flags) {
 }
 #endif
 
+bool syncRgbWrite(int fd, bool begin) {
+#ifdef YOLO_RGA
+    return syncCpu(fd, begin ? DMA_BUF_SYNC_START : DMA_BUF_SYNC_END);
+#else
+    (void)fd;
+    (void)begin;
+    return false;
+#endif
+}
+
 bool resizeToRgb(const VideoFrame &frame, const InputBuffer &dst, int side, cv::Rect &roi) {
 #ifdef YOLO_RGA
     const int w = frame.size().width, h = frame.size().height;
@@ -23,6 +33,10 @@ bool resizeToRgb(const VideoFrame &frame, const InputBuffer &dst, int side, cv::
     if (frame.fd >= 0) {
         if (!frame.owner || frame.hstride < w || frame.vstride < h) return false;
         src = wrapbuffer_fd_t(frame.fd, w, h, frame.hstride, frame.vstride, RK_FORMAT_YCbCr_420_SP);
+    } else if (!frame.nv12.empty()) {
+        if (frame.nv12.type() != CV_8UC1 || !frame.nv12.isContinuous() ||
+            frame.nv12.cols != w || frame.nv12.rows != h + h / 2) return false;
+        src = wrapbuffer_virtualaddr_t(frame.nv12.data, w, h, w, h, RK_FORMAT_YCbCr_420_SP);
     } else {
         if (frame.bgr.type() != CV_8UC3 || !frame.bgr.isContinuous()) return false;
         src = wrapbuffer_virtualaddr_t(frame.bgr.data, w, h, w, h, RK_FORMAT_BGR_888);
