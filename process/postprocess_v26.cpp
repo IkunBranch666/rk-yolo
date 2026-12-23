@@ -2,6 +2,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <algorithm>
+#include <mutex>
 #include <math.h>
 #include "utils/logging.h"
 
@@ -51,23 +52,23 @@ namespace yolo
     static float objectThreshold = 0.35f;
     static float nmsThreshold = 0.40f;
     static int maxDet = 300;
-    static bool paramsLoaded = false;
+    static std::once_flag paramsOnce;
 
     static void LoadPostprocessParams()
     {
-        if (paramsLoaded) return;
-        if (const char *value = getenv("YOLO_CONF")) {
-            objectThreshold = static_cast<float>(atof(value));
-        }
-        if (const char *value = getenv("YOLO_NMS")) {
-            nmsThreshold = static_cast<float>(atof(value));
-        }
-        if (const char *value = getenv("YOLO_MAX_DET")) {
-            maxDet = std::max(1, atoi(value));
-        }
-        paramsLoaded = true;
-        NN_LOG_INFO("YOLO postprocess params: conf=%.4f, nms=%.4f, max_det=%d",
-                    objectThreshold, nmsThreshold, maxDet);
+        std::call_once(paramsOnce, [] {
+            if (const char *value = getenv("YOLO_CONF")) {
+                objectThreshold = static_cast<float>(atof(value));
+            }
+            if (const char *value = getenv("YOLO_NMS")) {
+                nmsThreshold = static_cast<float>(atof(value));
+            }
+            if (const char *value = getenv("YOLO_MAX_DET")) {
+                maxDet = std::max(1, atoi(value));
+            }
+            NN_LOG_INFO("YOLO postprocess params: conf=%.4f, nms=%.4f, max_det=%d",
+                        objectThreshold, nmsThreshold, maxDet);
+        });
     }
     // Maritime YOLO26 contract: three feature levels and five ordered classes.
     static int headNum = 3;

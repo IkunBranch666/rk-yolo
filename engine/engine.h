@@ -4,6 +4,7 @@
 #define RK3588_DEMO_ENGINE_H
 
 #include "types/error.h"
+#include "types/video_frame.h"
 #include "types/datatype.h"
 
 #include <vector>
@@ -20,6 +21,8 @@ public:
     virtual const std::vector<tensor_attr_s> &GetInputShapes() = 0;                                                      // 获取输入张量的形状
     virtual const std::vector<tensor_attr_s> &GetOutputShapes() = 0;                                                     // 获取输出张量的形状
     virtual nn_error_e Run(std::vector<tensor_data_s> &inputs, std::vector<tensor_data_s> &outpus, bool want_float) = 0; // 运行模型
+
+    virtual nn_error_e BindRgbInput(InputBuffer &) { return NN_ERROR; }
 
     // 设置 NPU 核心掩码（rknn_core_mask：1/2/4 = 核0/1/2，7 = 三核并用）。
     // 基类默认空实现；RKEngine 重写为 rknn_set_core_mask。

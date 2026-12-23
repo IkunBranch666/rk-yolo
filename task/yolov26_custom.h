@@ -16,6 +16,7 @@ public:
 
     nn_error_e LoadModel(const char *model_path);
     nn_error_e Run(const cv::Mat &img, std::vector<Detection> &objects);
+    nn_error_e RunFrame(const VideoFrame &frame, std::vector<Detection> &objects, FrameTimes &times);
     nn_error_e SetNpuCoreMask(int core_mask); // 转发给引擎：NPU 核心掩码（1/2/4=核0/1/2，7=三核）
 
 private:
@@ -23,6 +24,8 @@ private:
     nn_error_e Inference();
     nn_error_e Postprocess(const cv::Mat &img, std::vector<Detection> &objects);
 
+    nn_error_e Decode(cv::Size canvas, cv::Size original, const cv::Rect &roi, std::vector<Detection> &objects);
+    InputBuffer bound_;
     bool ready_;
     LetterBoxInfo letterbox_info_;
     tensor_data_s input_tensor_;

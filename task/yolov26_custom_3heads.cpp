@@ -172,10 +172,34 @@ void letterbox_decode(std::vector<Detection> &objects, bool hor, int pad)
 
 nn_error_e Yolov26Custom::Run(const cv::Mat &img, std::vector<Detection> &objects)
 {
-    cv::Mat image_letterbox;
-    Preprocess(img, image_letterbox);
-    Inference();
-    Postprocess(image_letterbox, objects);
+    VideoFrame frame;
+    frame.bgr = img;
+    FrameTimes times;
+    return RunFrame(frame, objects, times);
+}
+
+nn_error_e Yolov26Custom::RunFrame(const VideoFrame &frame, std::vector<Detection> &objects,
+                                  FrameTimes &times)
+{
+    objects.clear();
+    const auto &img = frame.bgr;
+    if (frame.fd >= 0 || img.empty() || img.type() != CV_8UC3) return NN_RKNN_INPUT_ATTR_ERROR;
+    if (!ready_) return NN_RKNN_MODEL_NOT_LOAD;
+    const char *pre = getenv("YOLO_PREPROCESS");
+    if (pre && std::string(pre) == "rga") return NN_RKNN_INPUT_ATTR_ERROR;
+    cv::Mat padded;
+    const auto start = FrameClock::now();
+    auto status = Preprocess(img, padded);
+    if (status != NN_SUCCESS) return status;
+    const auto pre_end = FrameClock::now();
+    status = Inference();
+    if (status != NN_SUCCESS) return status;
+    const auto infer_end = FrameClock::now();
+    status = Postprocess(padded, objects);
+    if (status != NN_SUCCESS) return status;
     letterbox_decode(objects, letterbox_info_.hor, letterbox_info_.pad);
+    times.pre = elapsedMs(start, pre_end);
+    times.inference = elapsedMs(pre_end, infer_end);
+    times.post = elapsedMs(infer_end, FrameClock::now());
     return NN_SUCCESS;
 }

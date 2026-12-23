@@ -15,6 +15,10 @@
 #include <vector>
 
 #include "draw/cv_draw.h"
+#include "benchmark_stats.h"
+#ifdef YOLO_MPP
+#include "rkmedia/mpp_reader.h"
+#endif
 #include "task/yolov26_custom.h"
 #include "task/yolov26_thread_pool.h"
 #include "utils/logging.h"
@@ -246,8 +250,8 @@ void WritePredictionManifest(const std::string &pred_dir,
     file << "],\n"
          << "  \"sample_set_sha256\": \"computed_by_common_evaluator\",\n"
          << "  \"class_names\": [\"swimmer\", \"boat\", \"jetski\", \"life_saving_appliances\", \"buoy\"],\n"
-         << "  \"thresholds\": {\"conf\": " << GetEnvString("YOLO_CONF", "0.001")
-         << ", \"nms\": " << GetEnvString("YOLO_NMS", "0.70")
+         << "  \"thresholds\": {\"conf\": " << GetEnvString("YOLO_CONF", "0.35")
+         << ", \"nms\": " << GetEnvString("YOLO_NMS", "0.40")
          << ", \"max_det\": " << GetEnvString("YOLO_MAX_DET", "300") << "},\n"
          << "  \"image_stems\": [";
     for (size_t index = 0; index < image_paths.size(); ++index) {
@@ -264,8 +268,8 @@ void PrintUsage(const char *program) {
     NN_LOG_INFO("  %s ./weights/maritime_int8.rknn ./demo.mp4 3 - 0", program);
     NN_LOG_INFO("  %s ./weights/maritime_int8.rknn ./images/val 3 ./preds/rknn_int8 0 0 rknn_int8", program);
     NN_LOG_INFO("Environment variables:");
-    NN_LOG_INFO("  YOLO_CONF=0.001 YOLO_NMS=0.70 YOLO_MAX_DET=300 YOLO_MAX_IMAGES=0");
-    NN_LOG_INFO("  YOLO_VIDEO_BACKEND=ffmpeg avoids RK RGA video conversion issues.");
+    NN_LOG_INFO("  YOLO_CONF=0.35 YOLO_NMS=0.40 YOLO_MAX_DET=300 YOLO_MAX_IMAGES=0");
+    NN_LOG_INFO("  YOLO_VIDEO_BACKEND=ffmpeg|gstreamer|any|mpp; YOLO_PREPROCESS=opencv|rga");
     NN_LOG_INFO("  YOLO_DISPLAY=1 enables OpenCV windows; default is headless/no display.");
 }
 
@@ -463,118 +467,146 @@ int RunVideoDemo(const std::string &model_file,
                  int num_threads,
                  const std::string &pred_dir,
                  bool record) {
+    const bool hardware = ToLower(GetEnvString("YOLO_VIDEO_BACKEND", "ffmpeg")) == "mpp";
+    const bool display = EnvEnabled("YOLO_DISPLAY") && !EnvEnabled("YOLO_NO_DISPLAY");
+    const auto pre = GetEnvString("YOLO_PREPROCESS", "opencv");
+    if ((pre != "opencv" && pre != "rga") ||
+        (hardware && (pre != "rga" || record || display || !FileExists(video_file)))) {
+        NN_LOG_ERROR("MPP requires local H.264, YOLO_PREPROCESS=rga, no display/record.");
+        return -1;
+    }
+    // Construct the reader before the pool so the decoder outlives all tasks.
     cv::VideoCapture cap;
-    if (!OpenVideoCapture(video_file, cap)) {
-        NN_LOG_ERROR("Failed to open video file: %s", video_file.c_str());
-        return -1;
-    }
-
-    int width = static_cast<int>(cap.get(cv::CAP_PROP_FRAME_WIDTH));
-    int height = static_cast<int>(cap.get(cv::CAP_PROP_FRAME_HEIGHT));
-    int fps = static_cast<int>(cap.get(cv::CAP_PROP_FPS));
-    if (fps <= 0) fps = 25;
-    NN_LOG_INFO("Video size: %d x %d, fps: %d, threads: %d", width, height, fps, num_threads);
-
-    Yolov26ThreadPool pool;
-    if (pool.setUp(model_file, num_threads) != NN_SUCCESS) {
-        NN_LOG_ERROR("Thread pool setup failed!");
-        return -1;
-    }
-
-    MakeDirs(pred_dir);
+#ifdef YOLO_MPP
+    MppReader decoder;
+#endif
     cv::VideoWriter writer;
-    if (record) {
-        writer = cv::VideoWriter("result.mp4", cv::VideoWriter::fourcc('m', 'p', '4', 'v'), fps, cv::Size(width, height));
-    }
-
-    int job_cnt = 0;
-    int result_cnt = 0;
-    std::queue<cv::Mat> frame_queue;
-    cv::Mat img;
-
-    auto start_all = std::chrono::high_resolution_clock::now();
-    int frame_count = 0;
-    bool display = EnvEnabled("YOLO_DISPLAY") && !EnvEnabled("YOLO_NO_DISPLAY");
-    if (display) {
-        cv::namedWindow("YOLOv26 Real-time Detection", cv::WINDOW_AUTOSIZE);
-    }
-
-    bool is_quit = false;
-    while (!is_quit) {
-        if (job_cnt - result_cnt < num_threads + 2) {
-            cap >> img;
-            if (img.empty()) break;
-            pool.submitTask(img, job_cnt++);
-            frame_queue.push(img.clone());
-        }
-
-        std::vector<Detection> objects;
-        const nn_error_e result_status = pool.getTargetResultNonBlock(objects, result_cnt);
-        if (result_status == NN_SUCCESS) {
-            cv::Mat draw_img = frame_queue.front();
-            frame_queue.pop();
-
-            char stem[64];
-            snprintf(stem, sizeof(stem), "frame_%06d", result_cnt);
-            SavePredictions(pred_dir, stem, objects, draw_img.cols, draw_img.rows);
-
-            if (display || record) {
-                DrawDetections(draw_img, objects);
-            }
-            frame_count++;
-            auto current_time = std::chrono::high_resolution_clock::now();
-            auto elapsed_ms = std::chrono::duration_cast<std::chrono::microseconds>(current_time - start_all).count() / 1000.0;
-            if (elapsed_ms > 1000.0) {
-                float current_fps = frame_count / static_cast<float>(elapsed_ms / 1000.0);
-                NN_LOG_INFO("Threads: %d, pipeline FPS: %.2f", num_threads, current_fps);
-                frame_count = 0;
-                start_all = std::chrono::high_resolution_clock::now();
-            }
-
-            if (display) {
-                cv::imshow("YOLOv26 Real-time Detection", draw_img);
-                if (cv::waitKey(1) == 27) is_quit = true;
-            }
-            if (record) writer << draw_img;
-            result_cnt++;
-        } else if (result_status == NN_RESULT_NOT_READY) {
-            usleep(1000);
-        } else {
-            NN_LOG_ERROR("Inference failed for video frame %d", result_cnt);
+    if (hardware) {
+#ifdef YOLO_MPP
+        if (!decoder.open(video_file)) {
+            NN_LOG_ERROR("MPP open failed (local H.264 required)");
             return -1;
         }
-    }
-
-    while (result_cnt < job_cnt) {
-        std::vector<Detection> objects;
-        const nn_error_e result_status = pool.getTargetResultNonBlock(objects, result_cnt);
-        if (result_status == NN_SUCCESS) {
-            cv::Mat draw_img = frame_queue.front();
-            frame_queue.pop();
-
-            char stem[64];
-            snprintf(stem, sizeof(stem), "frame_%06d", result_cnt);
-            SavePredictions(pred_dir, stem, objects, draw_img.cols, draw_img.rows);
-
-            if (display || record) {
-                DrawDetections(draw_img, objects);
-            }
-            if (display) {
-                cv::imshow("YOLOv26 Real-time Detection", draw_img);
-                cv::waitKey(1);
-            }
-            if (record) writer << draw_img;
-            result_cnt++;
-        } else if (result_status == NN_RESULT_NOT_READY) {
-            usleep(1000);
-        } else {
-            NN_LOG_ERROR("Inference failed while draining video frame %d", result_cnt);
-            return -1;
+#else
+        NN_LOG_ERROR("Rebuild with -DYOLO_MPP=ON");
+        return -1;
+#endif
+    } else {
+        if (!OpenVideoCapture(video_file, cap)) return -1;
+        if (record) {
+            double fps = cap.get(cv::CAP_PROP_FPS);
+            cv::Size size(int(cap.get(cv::CAP_PROP_FRAME_WIDTH)), int(cap.get(cv::CAP_PROP_FRAME_HEIGHT)));
+            if (!writer.open("result.mp4", cv::VideoWriter::fourcc('m','p','4','v'),
+                             fps > 0 ? fps : 25, size)) return -1;
         }
     }
-
+    MakeDirs(pred_dir);
+    Yolov26ThreadPool pool;
+    if (pool.setUp(model_file, num_threads) != NN_SUCCESS) return -1;
+    // Only the ordered consumer releases a slot. VideoCapture never overwrites
+    // a Mat while its previous task still reads the pixel buffer.
+    struct Slot {
+        VideoFrame frame;
+        cv::Size size;
+        FrameClock::time_point begin, read;
+    };
+    const int capacity = GetEnvInt("YOLO_INFLIGHT", num_threads + 2);
+    if (capacity < 1 || capacity > 32) {
+        NN_LOG_ERROR("YOLO_INFLIGHT must be in 1..32");
+        return -1;
+    }
+    NN_LOG_INFO("Video slot capacity=%d", capacity);
+    std::vector<Slot> slots(capacity);
+    int submitted = 0, completed = 0;
+    size_t boxes = 0;
+    bool eof = false;
+    BenchmarkStats read, wait, prep, infer, post, reorder, total;
+    const auto start = FrameClock::now();
+    auto last = start;
+    int prior = 0;
+    while (!eof || completed < submitted) {
+        if (!eof && submitted - completed < capacity) {
+            auto &slot = slots[submitted % capacity];
+            slot.begin = FrameClock::now();
+            int got = 0;
+#ifdef YOLO_MPP
+            if (hardware) got = decoder.read(slot.frame);
+            else
+#endif
+                got = cap.read(slot.frame.bgr) ? 1 : 0;
+            slot.read = FrameClock::now();
+            if (got < 0) {
+                NN_LOG_ERROR("Decode failed after %d frames", submitted);
+                return -1;
+            }
+            if (!got) {
+                eof = true;
+            } else {
+                slot.size = slot.frame.size();
+                if (pool.submitFrame(slot.frame, submitted) != NN_SUCCESS) return -1;
+                if (hardware) slot.frame = VideoFrame{}; // task now holds the MPP owner
+                ++submitted;
+            }
+        }
+        if (submitted == completed) continue;
+        std::vector<Detection> objects;
+        FrameTimes times;
+        const auto status = pool.getTargetResultNonBlock(objects, completed, &times);
+        if (status == NN_RESULT_NOT_READY) {
+            if (eof || submitted - completed == capacity) usleep(500);
+            continue;
+        }
+        if (status != NN_SUCCESS) {
+            NN_LOG_ERROR("Video frame %d failed: %d", completed, status);
+            return -1;
+        }
+        auto &slot = slots[completed % capacity];
+        const auto now = FrameClock::now();
+        read.Add(elapsedMs(slot.begin, slot.read));
+        wait.Add(times.queue);
+        prep.Add(times.pre);
+        infer.Add(times.inference);
+        post.Add(times.post);
+        reorder.Add(elapsedMs(times.done, now));
+        total.Add(elapsedMs(slot.begin, now));
+        boxes += objects.size();
+        char stem[64];
+        snprintf(stem, sizeof(stem), "frame_%06d", completed);
+        SavePredictions(pred_dir, stem, objects, slot.size.width, slot.size.height);
+        auto &image = slot.frame.bgr;
+        if (display || record) DrawDetections(image, objects);
+        if (display) {
+            cv::imshow("YOLOv26 Real-time Detection", image);
+            if (cv::waitKey(1) == 27) eof = true;
+        }
+        if (record) writer << image;
+        ++completed;
+        if (elapsedMs(last, now) >= 1000) {
+            NN_LOG_INFO("Threads: %d, pipeline FPS: %.2f", num_threads,
+                        (completed - prior) * 1000.0 / elapsedMs(last, now));
+            last = now;
+            prior = completed;
+        }
+    }
+    const double wall = elapsedMs(start, FrameClock::now());
     if (display) cv::destroyAllWindows();
-    NN_LOG_INFO("Video processing complete. Frames: %d", result_cnt);
+    if (!completed) return -1;
+    NN_LOG_INFO("RESULT reader=%s pre=%s threads=%d frames=%d boxes=%zu wall_ms=%.3f fps=%.2f",
+                hardware ? "mpp" : cap.getBackendName().c_str(), pre.c_str(), num_threads,
+                completed, boxes, wall, completed * 1000.0 / wall);
+    auto report = [](const char *name, const BenchmarkStats &stats) {
+        NN_LOG_INFO("STAGE %s n=%zu mean=%.3f p50=%.3f p95=%.3f p99=%.3f ms", name,
+                    stats.Count(), stats.Mean(), stats.Percentile(.50), stats.Percentile(.95),
+                    stats.Percentile(.99));
+    };
+    report("read", read);
+    report("queue", wait);
+    report("pre", prep);
+    report("inference", infer);
+    report("post", post);
+    report("ordered_wait", reorder);
+    report("read_to_result", total);
+    NN_LOG_INFO("Video processing complete. Frames: %d", completed);
     return 0;
 }
 
@@ -590,6 +622,10 @@ int main(int argc, char **argv) {
     std::string backend = argc > 7 ? argv[7] : GetEnvString("YOLO_BACKEND", "rknn_unknown");
     if (max_images < 0) max_images = 0;
 
+    if (num_threads > 32) {
+        NN_LOG_ERROR("Use at most 32 workers");
+        return -1;
+    }
     PrintUsage(argv[0]);
     NN_LOG_INFO("Model: %s", model_file.c_str());
     NN_LOG_INFO("Source: %s", source.c_str());

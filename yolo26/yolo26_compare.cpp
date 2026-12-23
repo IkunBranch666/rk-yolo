@@ -159,7 +159,7 @@ int RunSaveResults(const std::string &model_file,
 
         std::vector<Detection> objects;
         cv::Mat infer_image = image.clone();
-        model.Run(infer_image, objects);
+        if (model.Run(infer_image, objects) != NN_SUCCESS) return -1;
         total_boxes += objects.size();
 
         cv::Mat draw_image = image.clone();

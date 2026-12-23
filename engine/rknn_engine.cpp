@@ -24,6 +24,7 @@ nn_error_e RKEngine::LoadModelFile(const char *model_file)
         return NN_LOAD_MODEL_FAIL; // 返回错误码：加载模型文件失败
     }
     int ret = rknn_init(&rknn_ctx_, model, model_len, 0, NULL); // 初始化rknn context
+    free(model);  // rknn_init has consumed the model blob.
     if (ret < 0)
     {
         NN_LOG_ERROR("rknn_init fail! ret=%d", ret);
@@ -70,13 +71,15 @@ nn_error_e RKEngine::LoadModelFile(const char *model_file)
     }
     NN_LOG_INFO("model input num: %d, output num: %d", io_num.n_input, io_num.n_output);
 
+    if (io_num.n_input != 1 || !io_num.n_output || io_num.n_output > g_max_io_num)
+        return NN_IO_NUM_NOT_MATCH;
     // 保存输入输出个数
     input_num_ = io_num.n_input;
     output_num_ = io_num.n_output;
 
     // 输入属性
     NN_LOG_INFO("input tensors:");
-    rknn_tensor_attr input_attrs[io_num.n_input];
+    rknn_tensor_attr input_attrs[g_max_io_num];
     memset(input_attrs, 0, sizeof(input_attrs));
     for (int i = 0; i < io_num.n_input; i++)
     {
@@ -87,6 +90,7 @@ nn_error_e RKEngine::LoadModelFile(const char *model_file)
             NN_LOG_ERROR("rknn_query fail! ret=%d", ret);
             return NN_RKNN_QUERY_FAIL;
         }
+        if (input_attrs[i].n_dims > g_max_num_dims) return NN_RKNN_INPUT_ATTR_ERROR;
         print_tensor_attr(&(input_attrs[i]));
         // set input_shapes_
         in_shapes_.push_back(rknn_tensor_attr_convert(input_attrs[i]));
@@ -94,7 +98,7 @@ nn_error_e RKEngine::LoadModelFile(const char *model_file)
 
     // 输出属性
     NN_LOG_INFO("output tensors:");
-    rknn_tensor_attr output_attrs[io_num.n_output];
+    rknn_tensor_attr output_attrs[g_max_io_num];
     memset(output_attrs, 0, sizeof(output_attrs));
     for (int i = 0; i < io_num.n_output; i++)
     {
@@ -105,6 +109,7 @@ nn_error_e RKEngine::LoadModelFile(const char *model_file)
             NN_LOG_ERROR("rknn_query fail! ret=%d", ret);
             return NN_RKNN_QUERY_FAIL;
         }
+        if (output_attrs[i].n_dims > g_max_num_dims) return NN_RKNN_OUTPUT_ATTR_ERROR;
         print_tensor_attr(&(output_attrs[i]));
         // set output_shapes_
         out_shapes_.push_back(rknn_tensor_attr_convert(output_attrs[i]));
@@ -146,18 +151,14 @@ nn_error_e RKEngine::Run(std::vector<tensor_data_s> &inputs, std::vector<tensor_
         return NN_IO_NUM_NOT_MATCH;
     }
 
-    // 设置rknn inputs
-    rknn_input rknn_inputs[g_max_io_num];
-    for (int i = 0; i < inputs.size(); i++)
-    {
-        // 将自定义的tensor_data_s转换为rknn_input
-        rknn_inputs[i] = tensor_data_to_rknn_input(inputs[i]);
-    }
-    int ret = rknn_inputs_set(rknn_ctx_, (uint32_t)inputs.size(), rknn_inputs);
-    if (ret < 0)
-    {
-        NN_LOG_ERROR("rknn_inputs_set fail! ret=%d", ret);
-        return NN_RKNN_INPUT_SET_FAIL;
+    int ret = 0;
+    if (!bound_input_) {
+        rknn_input input = tensor_data_to_rknn_input(inputs[0]);
+        ret = rknn_inputs_set(rknn_ctx_, 1, &input);
+        if (ret < 0) {
+            NN_LOG_ERROR("rknn_inputs_set failed: %d", ret);
+            return NN_RKNN_INPUT_SET_FAIL;
+        }
     }
 
     // 推理
@@ -174,6 +175,11 @@ nn_error_e RKEngine::Run(std::vector<tensor_data_s> &inputs, std::vector<tensor_
     memset(rknn_outputs, 0, sizeof(rknn_outputs));
     for (int i = 0; i < output_num_; ++i)
     {
+        // The application owns these buffers for the lifetime of the model.
+        rknn_outputs[i].index = i;
+        rknn_outputs[i].is_prealloc = 1;
+        rknn_outputs[i].buf = outputs[i].data;
+        rknn_outputs[i].size = outputs[i].attr.size;
         rknn_outputs[i].want_float = want_float ? 1 : 0;
     }
     ret = rknn_outputs_get(rknn_ctx_, output_num_, rknn_outputs, NULL);
@@ -184,15 +190,31 @@ nn_error_e RKEngine::Run(std::vector<tensor_data_s> &inputs, std::vector<tensor_
         return NN_RKNN_OUTPUT_GET_FAIL;
     }
 
-    NN_LOG_DEBUG("output num: %d", output_num_);
-    // copy rknn outputs to tensor_data_s
-    for (int i = 0; i < output_num_; ++i)
-    {
-        // 将rknn_output转换为自定义的tensor_data_s
-        rknn_output_to_tensor_data(rknn_outputs[i], outputs[i]);
-        NN_LOG_DEBUG("output[%d] size=%d", i, outputs[i].attr.size);
-        free(rknn_outputs[i].buf); // 释放缓存
-    }
+    return rknn_outputs_release(rknn_ctx_, output_num_, rknn_outputs) == RKNN_SUCC
+        ? NN_SUCCESS : NN_RKNN_OUTPUT_GET_FAIL;
+}
+
+nn_error_e RKEngine::BindRgbInput(InputBuffer &buffer)
+{
+    rknn_tensor_attr attr{};
+    if (!ctx_created_ || bound_input_ ||
+        rknn_query(rknn_ctx_, RKNN_QUERY_INPUT_ATTR, &attr, sizeof(attr)) != RKNN_SUCC ||
+        attr.fmt != RKNN_TENSOR_NHWC || attr.dims[3] != 3)
+        return NN_RKNN_INPUT_ATTR_ERROR;
+    // The RGA writes RGB bytes. Allow the runtime to apply any model conversion.
+    attr.type = RKNN_TENSOR_UINT8;
+    attr.pass_through = 0;
+    const uint32_t stride = attr.w_stride ? attr.w_stride : attr.dims[2];
+    if (stride < attr.dims[2] || stride > 16384) return NN_RKNN_INPUT_ATTR_ERROR;
+    const uint32_t bytes = std::max(attr.size_with_stride, stride * attr.dims[1] * 3u);
+    bound_input_ = rknn_create_mem(rknn_ctx_, bytes);
+    if (!bound_input_ || bound_input_->fd < 0 || bound_input_->offset != 0 ||
+        rknn_set_io_mem(rknn_ctx_, bound_input_, &attr) != RKNN_SUCC)
+        return NN_RKNN_INPUT_SET_FAIL;
+    buffer.fd = bound_input_->fd;
+    buffer.mapped = bound_input_->virt_addr;
+    buffer.stride = static_cast<int>(stride);
+    NN_LOG_INFO("RKNN bound input: fd=%d stride=%d bytes=%u", buffer.fd, buffer.stride, bytes);
     return NN_SUCCESS;
 }
 
@@ -201,6 +223,7 @@ RKEngine::~RKEngine()
 {
     if (ctx_created_)
     {
+        if (bound_input_) rknn_destroy_mem(rknn_ctx_, bound_input_);
         rknn_destroy(rknn_ctx_);
         NN_LOG_INFO("rknn context destroyed!");
     }

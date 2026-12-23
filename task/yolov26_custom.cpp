@@ -1,5 +1,5 @@
 #include "yolov26_custom.h"
-#include <random>
+#include "process/rga_input.h"
 #include "utils/logging.h"
 // 🌟 引入重命名后的 V26 头文件
 #include "process/preprocess_v26.h"
@@ -37,6 +37,7 @@ Yolov26Custom::~Yolov26Custom()
 
 nn_error_e Yolov26Custom::LoadModel(const char *model_path)
 {
+    if (ready_ || input_tensor_.data || bound_.fd >= 0) return NN_ERROR;
     auto ret = engine_->LoadModelFile(model_path);
     if (ret != NN_SUCCESS)
     {
@@ -50,8 +51,21 @@ nn_error_e Yolov26Custom::LoadModel(const char *model_path)
         NN_LOG_ERROR("yolov26 input tensor number is not 1, but %ld", input_shapes.size());
         return NN_RKNN_INPUT_ATTR_ERROR;
     }
+    if (input_shapes[0].n_dims != 4 ||
+        (input_shapes[0].layout != NN_TENSOR_NHWC && input_shapes[0].layout != NN_TENSOR_NCHW))
+        return NN_RKNN_INPUT_ATTR_ERROR;
     nn_tensor_attr_to_cvimg_input_data(input_shapes[0], input_tensor_);
-    input_tensor_.data = malloc(input_tensor_.attr.size);
+    const auto &dims = input_tensor_.attr.dims;
+    if (dims[0] != 1 || dims[1] != 640 || dims[2] != 640 || dims[3] != 3)
+        return NN_RKNN_INPUT_ATTR_ERROR;
+    const char *pre = getenv("YOLO_PREPROCESS");
+    if (pre && std::string(pre) == "rga") {
+        auto status = engine_->BindRgbInput(bound_);
+        if (status != NN_SUCCESS) return status;
+    } else {
+        input_tensor_.data = malloc(input_tensor_.attr.size);
+        if (!input_tensor_.data) return NN_ERROR;
+    }
 
     auto output_shapes = engine_->GetOutputShapes();
     output_head_num_ = output_shapes.size();
@@ -60,14 +74,24 @@ nn_error_e Yolov26Custom::LoadModel(const char *model_path)
         NN_LOG_ERROR("yolov26 output tensor number is not 6 or 1, but %ld", output_shapes.size());
         return NN_RKNN_OUTPUT_ATTR_ERROR;
     }
-    if (output_shapes[0].type == NN_TENSOR_FLOAT16)
+    want_float_ = output_shapes[0].type != NN_TENSOR_INT8;
+    for (size_t i = 0; i < output_shapes.size(); ++i)
     {
-        want_float_ = true;
-        NN_LOG_WARNING("yolov26 output tensor type is float16, want type set to float32");
-    }
-    for (int i = 0; i < output_shapes.size(); i++)
-    {
-        tensor_data_s tensor;
+        const auto &o = output_shapes[i];
+        // Decoder below indexes fixed NCHW heads or exactly 300 rows of 6 values.
+        if (o.type != output_shapes[0].type) return NN_RKNN_OUTPUT_ATTR_ERROR;
+        if (output_head_num_ == 6) {
+            const uint32_t side = 80u >> (i / 2);
+            if (o.layout != NN_TENSOR_NCHW || o.n_dims != 4 || o.dims[0] != 1 ||
+                o.dims[1] != (i % 2 ? 5u : 4u) || o.dims[2] != side || o.dims[3] != side ||
+                o.n_elems != side * side * o.dims[1]) {
+                NN_LOG_ERROR("Incompatible maritime output at index %zu", i);
+                return NN_RKNN_OUTPUT_ATTR_ERROR;
+            }
+        } else if (o.n_elems != 1800 || o.n_dims < 2 || o.dims[o.n_dims-1] != 6) {
+            return NN_RKNN_OUTPUT_ATTR_ERROR;
+        }
+        tensor_data_s tensor{};
         tensor.attr.n_elems = output_shapes[i].n_elems;
         tensor.attr.n_dims = output_shapes[i].n_dims;
         for (int j = 0; j < output_shapes[i].n_dims; j++)
@@ -75,9 +99,10 @@ nn_error_e Yolov26Custom::LoadModel(const char *model_path)
             tensor.attr.dims[j] = output_shapes[i].dims[j];
         }
         tensor.attr.type = want_float_ ? NN_TENSOR_FLOAT : output_shapes[i].type;
-        tensor.attr.index = 0;
+        tensor.attr.index = i;
         tensor.attr.size = output_shapes[i].n_elems * nn_tensor_type_to_size(tensor.attr.type);
         tensor.data = malloc(tensor.attr.size);
+        if (!tensor.data) return NN_ERROR;
         output_tensors_.push_back(tensor);
         out_zps_.push_back(output_shapes[i].zp);
         out_scales_.push_back(output_shapes[i].scale);
@@ -107,9 +132,9 @@ nn_error_e Yolov26Custom::Inference()
     return engine_->Run(inputs, output_tensors_, want_float_);
 }
 
-nn_error_e Yolov26Custom::Postprocess(const cv::Mat &img, std::vector<Detection> &objects)
+nn_error_e Yolov26Custom::Decode(cv::Size canvas, cv::Size original, const cv::Rect &roi, std::vector<Detection> &objects)
 {
-    void *output_data[output_head_num_];
+    void *output_data[6]{};
     for (int i = 0; i < output_head_num_; i++)
     {
         output_data[i] = (void *)output_tensors_[i].data;
@@ -132,47 +157,78 @@ nn_error_e Yolov26Custom::Postprocess(const cv::Mat &img, std::vector<Detection>
         }
     }
 
-    int img_width = img.cols;
-    int img_height = img.rows;
-    for (int i = 0; i < DetectiontRects.size(); i += 6)
+    // Use the actual rounded RGA rectangle. Round only in source coordinates.
+    auto project = [&](float x, float y) {
+        const float px = (x * canvas.width - roi.x) * (float(original.width) / roi.width);
+        const float py = (y * canvas.height - roi.y) * (float(original.height) / roi.height);
+        return cv::Point(int(std::floor(px + 0.5f)), int(std::floor(py + 0.5f)));
+    };
+    for (size_t i = 0; i < DetectiontRects.size(); i += 6)
     {
         int classId = int(DetectiontRects[i + 0]);
         float conf = DetectiontRects[i + 1];
-        int xmin = int(DetectiontRects[i + 2] * float(img_width) + 0.5);
-        int ymin = int(DetectiontRects[i + 3] * float(img_height) + 0.5);
-        int xmax = int(DetectiontRects[i + 4] * float(img_width) + 0.5);
-        int ymax = int(DetectiontRects[i + 5] * float(img_height) + 0.5);
+        const auto tl = project(DetectiontRects[i+2], DetectiontRects[i+3]);
+        const auto br = project(DetectiontRects[i+4], DetectiontRects[i+5]);
         Detection result;
         result.class_id = classId;
         result.confidence = conf;
 
-        std::random_device rd;
-        std::mt19937 gen(rd());
-        std::uniform_int_distribution<int> dis(100, 255);
-        result.color = cv::Scalar(dis(gen), dis(gen), dis(gen));
+        if (classId < 0 || static_cast<size_t>(classId) >= g_classes.size())
+            return NN_RKNN_OUTPUT_ATTR_ERROR;
+        static const cv::Scalar colors[] = {{0,220,255},{90,230,70},{230,130,60},
+                                            {200,80,240},{50,110,255}};
+        result.color = colors[classId];
         result.className = g_classes[result.class_id];
-        result.box = cv::Rect(xmin, ymin, xmax - xmin, ymax - ymin);
+        result.box = cv::Rect(tl, br);
 
         objects.push_back(result);
     }
     return NN_SUCCESS;
 }
 
-void letterbox_decode(std::vector<Detection> &objects, bool hor, int pad)
-{
-    for (auto &obj : objects)
-    {
-        if (hor) obj.box.x -= pad;
-        else     obj.box.y -= pad;
-    }
-}
-
 nn_error_e Yolov26Custom::Run(const cv::Mat &img, std::vector<Detection> &objects)
 {
-    cv::Mat image_letterbox;
-    Preprocess(img, image_letterbox);
-    Inference();
-    Postprocess(image_letterbox, objects);
-    letterbox_decode(objects, letterbox_info_.hor, letterbox_info_.pad);
+    FrameTimes times;
+    VideoFrame frame;
+    frame.bgr = img;
+    return RunFrame(frame, objects, times);
+}
+
+nn_error_e Yolov26Custom::RunFrame(const VideoFrame &frame, std::vector<Detection> &objects,
+                                  FrameTimes &times)
+{
+    objects.clear();
+    if (!ready_) return NN_RKNN_MODEL_NOT_LOAD;
+    if (frame.fd < 0 && (frame.bgr.empty() || frame.bgr.type() != CV_8UC3))
+        return NN_RKNN_INPUT_ATTR_ERROR;
+    auto start = FrameClock::now();
+    cv::Size canvas;
+    cv::Rect roi;
+    cv::Mat padded;
+    if (bound_.fd >= 0) {
+        if (!resizeToRgb(frame, bound_, 640, roi)) return NN_RKNN_INPUT_SET_FAIL;
+        canvas = cv::Size(640,640);
+    } else {
+        if (frame.fd >= 0) return NN_RKNN_INPUT_ATTR_ERROR;
+        auto status = Preprocess(frame.bgr, padded);
+        if (status != NN_SUCCESS) return status;
+        canvas = padded.size();
+        roi = cv::Rect(letterbox_info_.hor ? letterbox_info_.pad : 0,
+                       letterbox_info_.hor ? 0 : letterbox_info_.pad,
+                       frame.bgr.cols, frame.bgr.rows);
+    }
+    auto pre = FrameClock::now();
+    auto status = Inference();
+    if (status != NN_SUCCESS) return status;
+    auto infer = FrameClock::now();
+    status = Decode(canvas, frame.size(), roi, objects);
+    if (status != NN_SUCCESS) {
+        objects.clear();
+        return status;
+    }
+    auto end = FrameClock::now();
+    times.pre = elapsedMs(start, pre);
+    times.inference = elapsedMs(pre, infer);
+    times.post = elapsedMs(infer, end);
     return NN_SUCCESS;
 }

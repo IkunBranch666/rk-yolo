@@ -157,7 +157,7 @@ int RunSpeedSingle(const std::string &model_file,
 
         std::vector<Detection> objects;
         auto start = std::chrono::high_resolution_clock::now();
-        model.Run(image, objects);
+        if (model.Run(image, objects) != NN_SUCCESS) return -1;
         auto end = std::chrono::high_resolution_clock::now();
 
         double infer_ms = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count() / 1000.0;
@@ -215,7 +215,10 @@ int RunSpeedThreadPool(const std::string &model_file,
         }
 
         std::vector<Detection> objects;
-        if (completed < submitted && pool.getTargetResultNonBlock(objects, completed) == NN_SUCCESS) {
+        const auto status = completed < submitted ? pool.getTargetResultNonBlock(objects, completed)
+                                                  : NN_RESULT_NOT_READY;
+        if (status != NN_SUCCESS && status != NN_RESULT_NOT_READY) return -1;
+        if (status == NN_SUCCESS) {
             total_objects += objects.size();
             completed++;
 
@@ -278,7 +281,7 @@ int RunAccuracyMode(const std::string &model_file,
 
         std::vector<Detection> objects;
         auto infer_start = std::chrono::high_resolution_clock::now();
-        model.Run(image, objects);
+        if (model.Run(image, objects) != NN_SUCCESS) return -1;
         auto infer_end = std::chrono::high_resolution_clock::now();
 
         cv::Mat draw_image = image.clone();

@@ -21,12 +21,14 @@ Yolov26ThreadPool::~Yolov26ThreadPool() {
 }
 
 nn_error_e Yolov26ThreadPool::setUp(const std::string &model_path, int num_threads) {
+    if (num_threads < 1 || !workers_.empty() || !results_map_.empty()) return NN_ERROR;
+    models_.clear();
     stop_ = false;
     for (int i = 0; i < num_threads; ++i) {
         auto model = std::make_unique<Yolov26Custom>();
         if (model->LoadModel(model_path.c_str()) != NN_SUCCESS) {
             NN_LOG_ERROR("Thread %d failed to load model: %s", i, model_path.c_str());
-            return NN_LOAD_MODEL_FAIL;  // 🌟 使用你 error.h 中正确的宏
+            return NN_LOAD_MODEL_FAIL;
         }
         // NPU 核策略（见文件头 NpuPolicy 注释）：
         //   per-core（默认）：每个 context 独占一个核（1/2/4 轮转）
@@ -46,59 +48,80 @@ nn_error_e Yolov26ThreadPool::setUp(const std::string &model_path, int num_threa
             NN_LOG_INFO("Thread %d loaded, NPU core mask=auto", i);
         }
         models_.push_back(std::move(model));
-        workers_.emplace_back(&Yolov26ThreadPool::workerLoop, this, i);
     }
+    // Publish a complete model vector before workers can access it.
+    for (int i = 0; i < num_threads; ++i)
+        workers_.emplace_back(&Yolov26ThreadPool::workerLoop, this, i);
     return NN_SUCCESS;
 }
 
-void Yolov26ThreadPool::submitTask(const cv::Mat &image, int task_id) {
-    auto task = std::make_shared<Yolov26Task>();
-    task->image = image;
-    task->task_id = task_id;
-    
-    std::lock_guard<std::mutex> res_lock(result_mutex_);
-    results_map_[task_id] = task->result_promise.get_future();
-
-    std::unique_lock<std::mutex> lock(queue_mutex_);
-    task_queue_.push(task);
-    lock.unlock();
-    condition_.notify_one();
+nn_error_e Yolov26ThreadPool::submitTask(const cv::Mat &image, int task_id) {
+    VideoFrame frame;
+    frame.bgr = image;
+    return submitFrame(frame, task_id);
 }
 
-nn_error_e Yolov26ThreadPool::getTargetResultNonBlock(std::vector<Detection> &results, int task_id) {
+nn_error_e Yolov26ThreadPool::submitFrame(const VideoFrame &frame, int task_id) {
+    auto task = std::make_shared<Yolov26Task>();
+    task->frame = frame;
+    task->task_id = task_id;
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (stop_ || workers_.empty()) return NN_STOPED;
+        std::lock_guard<std::mutex> res_lock(result_mutex_);
+        if (results_map_.count(task_id)) return NN_ERROR;
+        results_map_.emplace(task_id, task->result_promise.get_future());
+        task->submitted = FrameClock::now();
+        task_queue_.push(task);
+    }
+    condition_.notify_one();
+    return NN_SUCCESS;
+}
+
+nn_error_e Yolov26ThreadPool::getTargetResultNonBlock(std::vector<Detection> &results,
+                                                      int task_id, FrameTimes *times) {
     std::lock_guard<std::mutex> lock(result_mutex_);
     auto it = results_map_.find(task_id);
-    if (it != results_map_.end()) {
-        if (it->second.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-            results = it->second.get();
-            results_map_.erase(it);
-            return NN_SUCCESS;
-        }
-    }
-    return NN_RESULT_NOT_READY; 
+    if (it == results_map_.end() ||
+        it->second.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+        return NN_RESULT_NOT_READY;
+    auto result = it->second.get();
+    results_map_.erase(it);
+    results = std::move(result.objects);
+    if (times) *times = result.times;
+    return result.status;
 }
 
 void Yolov26ThreadPool::workerLoop(int thread_id) {
-    while (!stop_) {
+    for (;;) {
         std::shared_ptr<Yolov26Task> task;
         {
             std::unique_lock<std::mutex> lock(queue_mutex_);
             condition_.wait(lock, [this] { return stop_ || !task_queue_.empty(); });
-            
             if (stop_ && task_queue_.empty()) return;
-            
             task = task_queue_.front();
             task_queue_.pop();
         }
-
-        std::vector<Detection> results;
-        models_[thread_id]->Run(task->image, results);
-        task->result_promise.set_value(results);
+        FrameResult result;
+        result.times.queue = elapsedMs(task->submitted, FrameClock::now());
+        try {
+            result.status = models_[thread_id]->RunFrame(task->frame, result.objects, result.times);
+        } catch (const std::exception &e) {
+            NN_LOG_ERROR("frame %d: %s", task->task_id, e.what());
+            result.objects.clear();
+            result.status = NN_ERROR;
+        }
+        task->frame = VideoFrame{}; // release decoder buffer before signalling
+        result.times.done = FrameClock::now();
+        task->result_promise.set_value(std::move(result));
     }
 }
 
 void Yolov26ThreadPool::stopAll() {
-    stop_ = true;
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        stop_ = true; // reject new submissions, drain accepted ones
+    }
     condition_.notify_all();
     for (auto &worker : workers_) {
         if (worker.joinable()) worker.join();

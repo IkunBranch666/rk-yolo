@@ -13,6 +13,7 @@
 
 #include "utils/logging.h"
 #include "types/datatype.h"
+#include <climits>
 
 /**
  * @brief 加载模型文件
@@ -29,13 +30,19 @@ static unsigned char *load_model(const char *filename, int *model_size)
         return nullptr;
     }
     fseek(fp, 0, SEEK_END);
-    int model_len = ftell(fp);
+    const long length = ftell(fp);
+    if (length <= 0 || length > INT_MAX) {
+        fclose(fp);
+        return nullptr;
+    }
+    int model_len = static_cast<int>(length);
     unsigned char *model = (unsigned char *)malloc(model_len);
     fseek(fp, 0, SEEK_SET);
-    if (model_len != fread(model, 1, model_len, fp))
+    if (!model || static_cast<size_t>(model_len) != fread(model, 1, model_len, fp))
     {
         NN_LOG_ERROR("fread %s fail!", filename);
         free(model);
+        fclose(fp);
         return nullptr;
     }
     *model_size = model_len;
@@ -119,7 +126,7 @@ static tensor_datatype_e rknn_type_convert(rknn_tensor_type type)
 
 static tensor_attr_s rknn_tensor_attr_convert(const rknn_tensor_attr &attr)
 {
-    tensor_attr_s shape;
+    tensor_attr_s shape{};
     shape.n_dims = attr.n_dims;
     shape.index = attr.index;
     for (int i = 0; i < attr.n_dims; ++i)

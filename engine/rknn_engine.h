@@ -22,7 +22,10 @@ public:
     nn_error_e Run(std::vector<tensor_data_s> &inputs, std::vector<tensor_data_s> &outputs, bool want_float) override; // 运行模型
     nn_error_e SetNpuCoreMask(int core_mask) override;                                                                 // 设置 NPU 核心掩码
 
+    nn_error_e BindRgbInput(InputBuffer &buffer) override;
+
 private:
+    rknn_tensor_mem *bound_input_ = nullptr;
     // rknn context
     rknn_context rknn_ctx_; // rknn context
     bool ctx_created_;      // rknn context是否创建

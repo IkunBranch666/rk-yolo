@@ -49,9 +49,11 @@ add_executable(yolo26_benchmark
     yolo26/yolo26_benchmark.cpp
     ${YOLO26_CORE_SOURCES})
 
+add_executable(pool_test EXCLUDE_FROM_ALL tools/pool_test.cpp ${YOLO26_CORE_SOURCES})
+
 # 4 头（P2）与动态路由 3 头变体：需要时替换 postprocess/task 源文件即可，
 # 见本目录 README.md「检测头变体」一节。
-foreach(target yolo26_video yolo26_metrics yolo26_compare yolo26_benchmark)
+foreach(target yolo26_video yolo26_metrics yolo26_compare yolo26_benchmark pool_test)
     target_include_directories(${target} PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
         "${RKNN_INCLUDE_DIR}"
@@ -62,3 +64,26 @@ foreach(target yolo26_video yolo26_metrics yolo26_compare yolo26_benchmark)
         Threads::Threads)
     target_compile_options(${target} PRIVATE -O3 -Wall -Wextra -Wpedantic)
 endforeach()
+
+option(YOLO_RGA "Enable RGA preprocessing and shared RKNN input" ON)
+option(YOLO_MPP "Enable optional H.264 MP4 reader (requires RGA)" OFF)
+set(RGA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/rga/RK3588")
+foreach(target yolo26_video yolo26_metrics yolo26_compare yolo26_benchmark pool_test)
+    target_sources(${target} PRIVATE process/rga_input.cpp)
+    if(YOLO_RGA)
+        target_compile_definitions(${target} PRIVATE YOLO_RGA)
+        target_include_directories(${target} SYSTEM PRIVATE "${RGA_ROOT}/include")
+        target_link_libraries(${target} PRIVATE "${RGA_ROOT}/lib/aarch64/librga.so")
+    endif()
+endforeach()
+if(YOLO_MPP)
+    if(NOT YOLO_RGA)
+        message(FATAL_ERROR "YOLO_MPP requires YOLO_RGA")
+    endif()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(MPP REQUIRED IMPORTED_TARGET rockchip_mpp)
+    pkg_check_modules(AV REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil)
+    target_compile_definitions(yolo26_video PRIVATE YOLO_MPP)
+    target_sources(yolo26_video PRIVATE rkmedia/mpp_reader.cpp)
+    target_link_libraries(yolo26_video PRIVATE PkgConfig::MPP PkgConfig::AV)
+endif()
