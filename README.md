@@ -1,6 +1,10 @@
 # yolo-rk3588（缩减完整版 · YOLO26 海事五类）
 
-独立 CMake 工程。此次验证范围是下列四个工具，外部 edge 项目如共用本目录，需同步新增源文件和链接依赖。五类：`swimmer / boat / jetski / life_saving_appliances / buoy`。
+**[逐模块对照实验、板端历史实测与复现方法](experiments/README.md)**
+
+已实现本地 H.264 的 MPP 解码、RGA3 预处理、DMA-BUF 与 RKNN 输入绑定，以及独立的 V4L2 YUYV 相机采集。新增 12 组视频和 5 组相机实验。历史实测和新对照的验证状态见上方报告。仓库内已归档的数据可直接运行 `python3 -B tools/verify_modules.py` 核对。
+
+独立 CMake 工程。工具列表和独立相机实验见下文。外部 edge 项目如共用本目录，需同步新增源文件和链接依赖。五类：`swimmer / boat / jetski / life_saving_appliances / buoy`。
 
 ## 目录
 

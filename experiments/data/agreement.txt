@@ -1,0 +1,10 @@
+basepred frames=300 different_txt=246 ref_boxes=1615 boxes=1598 same_class_iou>=0.5 matched=448 median_iou=1.0000
+pred-ffmpeg-opencv frames=300 different_txt=0 ref_boxes=1615 boxes=1615 same_class_iou>=0.5 matched=1615 median_iou=1.0000
+pred-ffmpeg-rga frames=300 different_txt=298 ref_boxes=1615 boxes=1614 same_class_iou>=0.5 matched=1604 median_iou=0.8989
+pred-mpp-rga frames=300 different_txt=296 ref_boxes=1615 boxes=1611 same_class_iou>=0.5 matched=1604 median_iou=0.9000
+exact first50 ../basepred 41
+exact first50 reference 0
+exact first50 pred-ffmpeg-opencv 0
+ffmpeg-opencv-5-after frames=300 different_txt=0 ref_boxes=1615 boxes=1615 same_class_iou>=0.5 matched=1615 median_iou=1.0000
+mpp-rga-5-after frames=300 different_txt=0 ref_boxes=1611 boxes=1611 same_class_iou>=0.5 matched=1611 median_iou=1.0000
+mpp-rga-3-after frames=300 different_txt=0 ref_boxes=1611 boxes=1611 same_class_iou>=0.5 matched=1611 median_iou=1.0000
