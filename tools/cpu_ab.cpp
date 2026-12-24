@@ -70,6 +70,7 @@ int main(int argc, char **argv) try {
     mt19937 rng(3588);
     cv::RNG pixels(3588);
     Pre old, current;
+    const bool stages = getenv("YOLO_CPU_STAGES") && string(getenv("YOLO_CPU_STAGES")) == "1";
     const vector<cv::Size> shapes={{1280,720},{1920,1080},{640,480},{640,640},{720,1280},
         {1080,1920},{480,640},{640,360},{641,479},{320,240},{854,480},{1024,768},
         {1280,718},{160,121},{193,257},{1,1},{639,640},{1920,1086}};
@@ -119,21 +120,28 @@ int main(int argc, char **argv) try {
             check(cv::norm(old.rgb,current.rgb,cv::NORM_INF)==0 &&
                   inputs[i].post(false)==inputs[i].post(true),"timed input mismatch");
         }
-        for (int round=0;round<6;++round) for(int order=0;order<2;++order) {
-            const bool fast=(round+order)%2;
-            auto &prep=fast?current:old;
+        const int variants = stages ? 4 : 2;
+        for (int round=0;round<6;++round) for(int order=0;order<variants;++order) {
+            const int index = (round%2) ? variants-order-1 : order;
+            const int stage = stages ? index : 3 * index;
+            const char *names[] = {"before", "fresh", "reuse", "after"};
+            auto &prep = stage ? current : old;
+            auto prepare = [&](const cv::Mat &image) {
+                if (stage == 1) { prep.scratch.release(); prep.padded.release(); }
+                prep.run(stage > 0, image);
+            };
             constexpr int frames=160;
             vector<double> times; times.reserve(frames);
             double pre=0,post=0;
             for (int i=0;i<24;++i) {
-                prep.run(fast,images[i%8]); inputs[i%8].post(fast);
+                prepare(images[i%8]); inputs[i%8].post(stage == 3);
             }
             auto start=Clock::now();
             for (int i=0;i<frames;++i) {
                 auto t0=Clock::now();
-                prep.run(fast,images[i%8]);
+                prepare(images[i%8]);
                 auto t1=Clock::now();
-                auto result=inputs[i%8].post(fast);
+                auto result=inputs[i%8].post(stage == 3);
                 auto t2=Clock::now();
                 double a=chrono::duration<double,milli>(t1-t0).count();
                 double b=chrono::duration<double,milli>(t2-t1).count();
@@ -144,7 +152,7 @@ int main(int argc, char **argv) try {
             auto pct=[&](double p){ double k=p*(frames-1);int j=int(k);
                 return times[j]+(k-j)*(times[j+1]-times[j]); };
             csv<<shape.width<<"x"<<shape.height<<','<<order+1<<','<<round+1<<','
-               <<(fast?"after":"before")<<','<<frames<<','<<pre/frames<<','<<post/frames
+               <<names[stage]<<','<<frames<<','<<pre/frames<<','<<post/frames
                <<','<<pct(.5)<<','<<pct(.95)<<','<<pct(.99)<<','<<wall<<','<<1000*frames/wall<<endl;
         }
     }
